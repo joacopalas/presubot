@@ -14,33 +14,36 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
 
     n = 0
-    repaired = 0
+    adjusted = 0
+
     with inp.open(encoding="utf-8") as fin, out.open("w", encoding="utf-8") as fout:
         for line in fin:
             it = json.loads(line)
             n += 1
+
             precio = it.get("precio_c", 0)
             cantidad = it.get("cantidad_c", 0)
-            costo = it.get("costo_c", it.get("costo_total_c", 0))
+            costo = it.get("costo_c", 0)
 
-            expected = (precio * cantidad) // 100 if cantidad else None
-            ok = expected is not None and abs(expected - costo) <= max(2, costo // 100)
+            if cantidad > 0 and costo > 0:
+                # precio derivado = costo / cantidad (en centavos)
+                derived = (costo * 100) // cantidad
 
-            if not ok and cantidad:
-                # costo es la fuente confiable -> derivamos precio
-                reconciled_precio = (costo * 100) // cantidad
-                it["precio_c_original"] = precio
-                it["precio_c"] = reconciled_precio
-                it["precio_reconciliado"] = True
-                repaired += 1
+                # solo ajustar si difiere >1% del extraído
+                if precio > 0 and abs(derived - precio) * 100 > precio:
+                    it["precio_c_original"] = precio
+                    it["precio_c"] = derived
+                    it["precio_ajustado"] = True
+                    adjusted += 1
+                else:
+                    it["precio_ajustado"] = False
             else:
-                it["precio_reconciliado"] = False
+                it["precio_ajustado"] = False
 
-            it["consistente"] = True  # tras reconciliar, precio*cant == costo
             fout.write(json.dumps(it, ensure_ascii=False) + "\n")
 
     print(f"Items: {n}")
-    print(f"Precios reparados (costo/cantidad): {repaired}")
+    print(f"Precios ajustados (difieren >1%): {adjusted}")
     print(f"Salida: {out}")
 
 
