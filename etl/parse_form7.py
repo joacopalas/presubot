@@ -1,167 +1,381 @@
-import argparse
-import json
+from __future__ import annotations
+
 import re
-from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Dict, Iterable, Optional
 
-import pymupdf
+from .amounts import parse_amount, to_hundredths
 
-from etl.normalize import fold
-from etl.amounts import parse_amount, to_hundredths
 
-# Monto bien formado: siempre termina en ",XX"
-AMOUNT = r"\d{1,3}(?:\.\d{3})*,\d{2}"
+# --------------------------------------------------------------------
+# Marcadores de formulario
+# --------------------------------------------------------------------
 
-# Límite de ítem: partida + fuente
-ITEM_BOUNDARY_RE = re.compile(r"(?<![\d.])(?=\d\.\d\.\d\.\d{5}\s+\d{3}\s)")
+FORM7_MARKERS = [
+    "FORM. 7",
+    "FORM.7",
+    "FORM 7",
+    "PROGRAMACIÓN ANUAL DE COMPRAS",
+]
 
-# Ítem: partida fuente <texto> precio cantidad costo  (los 3 últimos montos)
-ITEM_RE = re.compile(
-    r"^\s*(?P<partida>\d\.\d\.\d\.\d{5})\s+(?P<fuente>\d{3})\s+"
-    r"(?P<mid>.*)"
-    r"(?P<precio>" + AMOUNT + r")\s+"
-    r"(?P<cantidad>" + AMOUNT + r")\s+"
-    r"(?P<costo>" + AMOUNT + r")",
-    re.S,
+OTHER_FORM_MARKERS = [
+    "FORM. 4",
+    "FORM.4",
+    "FORM. 5",
+    "FORM.5",
+    "FORM. 6",
+    "FORM.6",
+    "FORM. 8",
+    "FORM.8",
+    "FORM. 12",
+    "FORM.12",
+    "CUADRO DE METAS",
+    "DESCRIPCION DEL PROGRAMA",
+]
+
+ENTITY_KEYWORDS = [
+    ("EMVIAL", "EMVIAL"),
+    ("EMSUR", "EMSUr"),
+    ("EMDER", "EMDER"),
+    ("EMTURyC", "EMTURYC"),
+    ("EMTURYC", "EMTURYC"),
+    ("H.C.D", "HCD"),
+    ("HCD", "HCD"),
+    ("Departamento Ejecutivo", "Departamento Ejecutivo"),
+]
+
+
+# --------------------------------------------------------------------
+# Regex de ítems
+# --------------------------------------------------------------------
+
+# Sirve para encontrar el inicio de un ítems en cualquier parte del texto.
+ITEM_ANY_RE = re.compile(
+    r"\d\.\d\.\d\.\d{5}\s+\d{3}\s+"
 )
 
-STOP_RE = re.compile(r"(Total|Firma y Sello|Hoja:|FORM\.|R\.A\.F\.A\.M\.)", re.I)
-FORM_LABEL_RE = re.compile(r"\bform\.?\s*(\d{1,2})\b", re.I)
+# Boundary para cortar chunks cuando empieza una nueva partida.
+ITEM_BOUNDARY_RE = re.compile(
+    r"(?<![\d.])(?=\d\.\d\.\d\.\d{5}\s+\d{3}\s+)"
+)
 
-# contexto
-HOJA_RE = re.compile(r"Hoja:\s*(\d+)\s*de\s*(\d+)", re.I)
-FECHA_RE = re.compile(r"Fecha de Registro:\s*(\d{2}/\d{2}/\d{4}\s*\d{2}:\d{2})", re.I)
-JUR_CODES_RE = re.compile(r"(11\d{8})-\s*([^\d\n][^\n]*?)(?=\s*11\d{8}-|\s*$)")
-CAT_PROG_RE = re.compile(r"(\d{2}\.\d{2}\.\d{2})-\s*([^\n]+)")
-PROGRAMA_RE = re.compile(r"(?m)^\s*(\d{1,2})-\s+(.+?)\s+(\d{4})\s*$")
+# Regex principal para parsear un chunk que empieza en partida.
+ITEM_CHUNK_RE = re.compile(
+    r"""
+    ^\s*
+    (?P<partida>\d\.\d\.\d\.\d{5})
+    \s+
+    (?P<fuente>\d{3})
+    \s+
+    (?P<before>.*?)
+    \s+
+    (?P<precio>[\d.,]+)
+    \s+
+    (?P<cantidad>[\d.,]+)
+    \s+
+    (?P<costo>[\d.,]+)
+    """,
+    re.S | re.X,
+)
+
+# Unidades frecuentes detectadas en el documento.
 UNIT_RE = re.compile(
-    r"\s+(PROV ANU|ALQMEN S|C/U|Hs\.|ABMEN|SERV|UN|L|m2|Kg|MES|Copia|PAQ|RL|TAM|BD|caja|m|PROV|ANU)$",
+    r"""
+    \s+
+    (?P<unit>
+        PROV\ ANU
+      | ALQMEN\ S
+      | C/U
+      | Hs\.
+      | ABMEN
+      | SERV
+      | UN
+      | L
+      | m2
+      | Kg
+      | MES
+      | Copia
+      | PAQ
+      | RL
+      | TAM
+      | BD
+      | caja
+      | m
+      | PROV
+      | ANU
+    )
+    $
+    """,
+    re.I | re.X,
+)
+
+
+# --------------------------------------------------------------------
+# Regex de contexto / encabezado
+# --------------------------------------------------------------------
+
+HOJA_RE = re.compile(r"Hoja:\s*(?P<hoja>\d+\s*de\s*\d+)", re.I)
+
+FECHA_RE = re.compile(
+    r"Fecha de Registro:\s*(?P<fecha>\d{1,2}/\d{1,2}/\d{4}\s*\d{0,2}:?\d{0,2})",
     re.I,
 )
 
+CAT_RE = re.compile(r"Cat\.?\s*Programática:\s*(?P<cat>[^\n]+)", re.I)
 
-def detect_entity(text: str):
-    f = fold(text)
-    if "emvial" in f or "vialidad y alumbrado" in f: return "EMVIAL"
-    if "emsur" in f or "e.m.s.ur" in f or "servicios urbanos" in f or "enosur" in f: return "EMSUr"
-    if "emder" in f or "deportes y recreacion" in f: return "EMDER"
-    if "emtury" in f or "emturyc" in f or "turismo" in f: return "EMTURYC"
-    if "honorable concejo" in f or "h.c.d" in f: return "HCD"
-    if "departamento ejecutivo" in f or "municipalidad de gral" in f: return "Departamento Ejecutivo"
+CAT_LINE_RE = re.compile(
+    r"(?P<cat>\d{2}\.\d{2}\.\d{2}-[^\n]+)",
+    re.I,
+)
+
+SUBJUR_RE = re.compile(
+    r"(?P<code>11[12]\d{7})-\s*(?P<name>[^\n|]+)",
+    re.I,
+)
+
+JUR_RE = re.compile(r"Jurisdicción:\s*(?P<jur>[^\n]+)", re.I)
+
+
+# --------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------
+
+def normalize_ws(text: Optional[str]) -> str:
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def upper_has_any(text: str, markers: Iterable[str]) -> bool:
+    upper = text.upper()
+    return any(marker.upper() in upper for marker in markers)
+
+
+def is_form7_page(text: str) -> bool:
+    return upper_has_any(text, FORM7_MARKERS)
+
+
+def is_other_form_page(text: str) -> bool:
+    return upper_has_any(text, OTHER_FORM_MARKERS) and not is_form7_page(text)
+
+
+def detect_entity(text: str) -> Optional[str]:
+    upper = text.upper()
+    for keyword, entity in ENTITY_KEYWORDS:
+        if keyword.upper() in upper:
+            return entity
     return None
 
 
-def extract_context(text: str) -> dict:
-    ctx = {
-        "entidad": detect_entity(text),
-        "hoja": None, "fecha_registro": None,
-        "jurisdiccion": None, "subjurisdiccion": None,
-        "programa": None, "cat_programatica": None,
-    }
-    m = HOJA_RE.search(text)
-    if m: ctx["hoja"] = f"{m.group(1)} de {m.group(2)}"
-    m = FECHA_RE.search(text)
-    if m: ctx["fecha_registro"] = m.group(1).strip()
-    codes = JUR_CODES_RE.findall(text)
-    if len(codes) >= 1: ctx["jurisdiccion"] = f"{codes[0][0]}- {codes[0][1].strip()}"
-    if len(codes) >= 2: ctx["subjurisdiccion"] = f"{codes[1][0]}- {codes[1][1].strip()}"
-    m = CAT_PROG_RE.search(text)
-    if m: ctx["cat_programatica"] = f"{m.group(1)}- {m.group(2).strip()}"
-    m = PROGRAMA_RE.search(text)
-    if m: ctx["programa"] = f"{m.group(1)}- {m.group(2).strip()}"
-    return ctx
+def split_unit(before: str) -> tuple[str, Optional[str]]:
+    """
+    Intenta separar la unidad de medida del final de la descripción.
 
-
-def split_unit(mid: str):
-    mid = re.sub(r"\s+", " ", mid).strip()
-    m = UNIT_RE.search(mid)
+    Ejemplo:
+      "SOPORTE TECNICO UN" -> ("SOPORTE TECNICO", "UN")
+      "FIBRA OPTICA PROV ANU" -> ("FIBRA OPTICA", "PROV ANU")
+    """
+    before = normalize_ws(before)
+    m = UNIT_RE.search(before)
     if m:
-        return mid[: m.start()].strip(), m.group(1).strip()
-    return mid, None
+        unit = normalize_ws(m.group("unit"))
+        desc = before[: m.start()].strip()
+        return desc, unit
+
+    return before, None
 
 
-def extract_items(page_text: str):
-    for chunk in ITEM_BOUNDARY_RE.split(page_text):
+def split_item_chunks(text: str) -> Iterable[str]:
+    """
+    Divide el texto en chunks que empiezan en una partida presupuestaria.
+    """
+    text = text.replace("\u00a0", " ")
+    chunks = ITEM_BOUNDARY_RE.split(text)
+
+    for chunk in chunks:
         chunk = chunk.strip()
-        if not chunk:
-            continue
-        # cortar en Total/Firma/Hoja para no comerse el pie de página
-        chunk = STOP_RE.split(chunk)[0]
-        m = ITEM_RE.match(chunk)
-        if not m:
-            continue
-        desc, unidad = split_unit(m.group("mid"))
-        try:
-            precio_c = to_hundredths(parse_amount(m.group("precio")))
-            cantidad_c = to_hundredths(parse_amount(m.group("cantidad")))
-            costo_c = to_hundredths(parse_amount(m.group("costo")))
-        except Exception:
-            continue
-        yield {
-            "partida": m.group("partida"),
-            "fuente": m.group("fuente"),
-            "descripcion": desc,
-            "unidad_medida": unidad,
-            "precio_c": precio_c,
-            "cantidad_c": cantidad_c,
-            "costo_c": costo_c,
-        }
+        if chunk and ITEM_ANY_RE.match(chunk):
+            yield chunk
 
 
-def is_form7(text: str) -> bool:
-    # etiqueta literal Form. 7 o la frase del formulario
-    for m in FORM_LABEL_RE.finditer(text):
-        if m.group(1) == "7":
-            return True
-    f = fold(text)
-    return "anual de compras" in f
+# --------------------------------------------------------------------
+# Contexto de página
+# --------------------------------------------------------------------
+
+def parse_page_context(text: str, page_number: int) -> Optional[Dict[str, Any]]:
+    if not is_form7_page(text):
+        return None
+
+    first_item = ITEM_ANY_RE.search(text)
+    header_text = text[: first_item.start()] if first_item else text
+
+    entidad = detect_entity(header_text)
+
+    hoja_m = HOJA_RE.search(text)
+    hoja = normalize_ws(hoja_m.group("hoja")) if hoja_m else None
+
+    fecha_m = FECHA_RE.search(text)
+    fecha = normalize_ws(fecha_m.group("fecha")) if fecha_m else None
+
+    cat = None
+    cat_m = CAT_RE.search(text)
+    if cat_m and normalize_ws(cat_m.group("cat")):
+        cat = normalize_ws(cat_m.group("cat"))
+    else:
+        cats = CAT_LINE_RE.findall(text)
+        if cats:
+            cat = normalize_ws(cats[-1])
+
+    subjurisdiccion = None
+    subj_m = SUBJUR_RE.search(text)
+    if subj_m:
+        code = normalize_ws(subj_m.group("code"))
+        name = normalize_ws(subj_m.group("name"))
+        subjurisdiccion = f"{code}- {name}"
+
+    jurisdiccion = None
+    jur_m = JUR_RE.search(text)
+    if jur_m:
+        jurisdiccion = normalize_ws(jur_m.group("jur"))
+
+    return {
+        "page_context_detected": page_number,
+        "formulario": "Form. 7",
+        "entidad": entidad,
+        "jurisdiccion": jurisdiccion,
+        "subjurisdiccion": subjurisdiccion,
+        "cat_programatica": cat,
+        "hoja": hoja,
+        "fecha_registro": fecha,
+    }
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--pdf", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--max-pages", type=int, default=None)
-    args = ap.parse_args()
+# --------------------------------------------------------------------
+# Parseo de ítems
+# --------------------------------------------------------------------
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
+def parse_item_chunk(
+    chunk: str,
+    page_number: int,
+    context: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    chunk = normalize_ws(chunk)
 
-    doc = pymupdf.open(args.pdf)
-    total = len(doc)
-    limit = total if not args.max_pages else min(args.max_pages, total)
-    print(f"Páginas: {total}, procesando: {limit}")
+    m = ITEM_CHUNK_RE.match(chunk)
+    if not m:
+        return None
 
-    records = []
-    form7_pages = 0
-    pages_with_items = 0
+    partida = m.group("partida")
+    fuente = m.group("fuente")
+    before = m.group("before")
 
-    for i in range(limit):
-        page = doc.load_page(i)
-        text = page.get_text("text")
-        if not text or not is_form7(text):
-            continue
+    descripcion, unidad_medida = split_unit(before)
 
-        form7_pages += 1
-        ctx = extract_context(text)
-        page_items = list(extract_items(text))
-        if page_items:
-            pages_with_items += 1
+    precio = parse_amount(m.group("precio"))
+    cantidad = parse_amount(m.group("cantidad"))
+    costo = parse_amount(m.group("costo"))
 
-        for it in page_items:
-            records.append({"page": i + 1, "record_type": "form7_item", **ctx, **it})
+    precio_c = to_hundredths(precio)
+    cantidad_c = to_hundredths(cantidad)
+    costo_c = to_hundredths(costo)
 
-        if (i + 1) % 100 == 0:
-            print(f"  ...{i+1}/{limit}  form7={form7_pages} items={len(records)}")
+    # Validación:
+    # precio_c está en centavos.
+    # cantidad_c está en centésimas de unidad.
+    # costo_c debería ser precio_c * cantidad_c / 100.
+    computed_c = int(
+        (
+            Decimal(precio_c) * Decimal(cantidad_c) / Decimal(100)
+        ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
 
-    with out.open("w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    warning = None
+    if abs(computed_c - costo_c) > 1:
+        warning = (
+            f"costo_documento={costo_c} "
+            f"costo_calculado={computed_c}"
+        )
 
-    print(f"\nPáginas detectadas como Form.7: {form7_pages}")
-    print(f"Páginas Form.7 con ítems: {pages_with_items}")
-    print(f"Items con contexto: {len(records)}")
-    print(f"Salida: {out}")
+    context = context or {}
+
+    return {
+        "partida": partida,
+        "inciso": int(partida[0]) if partida and partida[0].isdigit() else None,
+        "fuente": fuente,
+        "descripcion": descripcion,
+        "unidad_medida": unidad_medida,
+        "precio_unit_c": precio_c,
+        "cantidad_c": cantidad_c,
+        "costo_total_c": costo_c,
+        "validacion": warning,
+        "page": page_number,
+        "raw": chunk[:1000],
+        "formulario": "Form. 7",
+        "entidad": context.get("entidad"),
+        "jurisdiccion": context.get("jurisdiccion"),
+        "subjurisdiccion": context.get("subjurisdiccion"),
+        "cat_programatica": context.get("cat_programatica"),
+        "hoja": context.get("hoja"),
+        "fecha_registro": context.get("fecha_registro"),
+    }
 
 
-if __name__ == "__main__":
-    main()
+def parse_item_from_text(
+    text: str,
+    page_number: int = 0,
+    context: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Helper para testear líneas sueltas.
+    """
+    chunks = list(split_item_chunks(text))
+    if not chunks:
+        return None
+
+    return parse_item_chunk(chunks[0], page_number, context)
+
+
+# --------------------------------------------------------------------
+# Parseo de PDF
+# --------------------------------------------------------------------
+
+def parse_pdf(
+    pdf_path: str,
+    max_pages: Optional[int] = None,
+    require_context: bool = True,
+) -> list[Dict[str, Any]]:
+    import pdfplumber
+
+    items: list[Dict[str, Any]] = []
+    current_context: Optional[Dict[str, Any]] = None
+
+    with pdfplumber.open(pdf_path) as pdf:
+        for page_number, page in enumerate(pdf.pages, start=1):
+            if max_pages and page_number > max_pages:
+                break
+
+            try:
+                text = page.extract_text(layout=True) or page.extract_text() or ""
+            except Exception:
+                text = ""
+
+            if not text.strip():
+                continue
+
+            if is_form7_page(text):
+                ctx = parse_page_context(text, page_number)
+                if ctx:
+                    current_context = ctx
+
+            elif is_other_form_page(text):
+                current_context = None
+
+            if require_context and not current_context:
+                continue
+
+            for chunk in split_item_chunks(text):
+                item = parse_item_chunk(chunk, page_number, current_context)
+                if item:
+                    items.append(item)
+
+    return items
