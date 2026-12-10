@@ -1,5 +1,6 @@
 import argparse
 import sqlite3
+from urllib.parse import urlparse
 
 import chromadb
 
@@ -139,8 +140,20 @@ def main():
         print("Nada para cargar. Saliendo.")
         return
 
-    # Usar cliente HTTP en lugar de PersistentClient
-    client = chromadb.HttpClient(host="127.0.0.1", port=8000)
+    # Usar cliente HTTP en lugar de PersistentClient.
+    # --chroma-url permite apuntar al servicio "chroma" dentro de Docker.
+    url = urlparse(args.chroma_url)
+    try:
+        client = chromadb.HttpClient(
+            host=url.hostname or "127.0.0.1",
+            port=url.port or (443 if url.scheme == "https" else 8000),
+            ssl=url.scheme == "https",
+        )
+        client.heartbeat()
+    except Exception as e:
+        raise SystemExit(
+            f"No se pudo conectar a Chroma en {args.chroma_url}: {e}"
+        )
 
     if args.recreate:
         try:

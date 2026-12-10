@@ -1,4 +1,6 @@
-FROM rust:1.82-bookworm AS builder
+# Cargo.lock resolvió dependencias con MSRV 1.88 (varios crates usan
+# edition 2024). Con 1.82 el build falla al parsear sus manifiestos.
+FROM rust:1.88-bookworm AS builder
 
 WORKDIR /build
 
