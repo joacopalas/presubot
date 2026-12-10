@@ -1,0 +1,75 @@
+name: presubot
+
+services:
+  chroma:
+    image: chromadb/chroma:latest
+    container_name: presubot-chroma
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      - IS_PERSISTENT=TRUE
+      - ANONYMIZED_TELEMETRY=FALSE
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: presubot-backend
+    depends_on:
+      - chroma
+    env_file:
+      - .env
+    environment:
+      HTTP_ADDR: 0.0.0.0:3001
+      SQLITE_PATH: /data/presupuesto2027.db
+      CHROMA_BASE_URL: http://chroma:8000/api/v2/tenants/default_tenant/databases/default_database
+      CHROMA_COLLECTION: presupuesto2027_all
+      NIM_EMBED_EXTRA_BODY: '{"input_type":"query"}'
+      LLM_MOCK: ${LLM_MOCK:-true}
+    volumes:
+      - ./data:/data
+    ports:
+      - "3001:3001"
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: presubot-frontend
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+  # Servicio opcional para cargar Chroma desde el ETL Python.
+  # Se corre solo con --profile setup.
+  chroma-loader:
+    image: python:3.12-slim
+    container_name: presubot-chroma-loader
+    profiles: ["setup"]
+    env_file:
+      - .env
+    environment:
+      NIM_EMBED_EXTRA_BODY: '{"input_type":"passage"}'
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: >
+      sh -c "
+        pip install --no-cache-dir chromadb requests python-dotenv &&
+        python -m etl.load_chroma_all
+          --db /app/data/presupuesto2027.db
+          --chroma-url http://chroma:8000
+          --collection presupuesto2027_all
+          --recreate
+      "
+    depends_on:
+      - chroma
+
+volumes:
+  chroma_data:

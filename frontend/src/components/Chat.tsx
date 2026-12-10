@@ -19,99 +19,106 @@ function Chat() {
     scrollToBottom()
   }, [messages])
 
-  const handleSubmit = async (e: React.FormEvent) => {
+    const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    
+
     if (!input.trim() || isLoading) return
 
     const userMessage = input.trim()
     setInput('')
-    
-    // Agregar mensaje del usuario
+
     setMessages(prev => [...prev, { role: 'user', content: userMessage }])
+    setMessages(prev => [...prev, { role: 'assistant', content: '' }])
     setIsLoading(true)
 
     try {
-      const response = await fetch('/api/query', {
+        const response = await fetch('/api/query/stream', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
         },
         body: JSON.stringify({ question: userMessage }),
-      })
+        })
 
-      if (!response.ok) {
+        if (!response.ok) {
         throw new Error(`Error: ${response.statusText}`)
-      }
+        }
 
-      // Leer la respuesta como stream
-      const reader = response.body?.getReader()
-      const decoder = new TextDecoder()
+        const reader = response.body?.getReader()
+        const decoder = new TextDecoder()
 
-      if (!reader) {
+        if (!reader) {
         throw new Error('No response body')
-      }
+        }
 
-      let assistantMessage = ''
-      setMessages(prev => [...prev, { role: 'assistant', content: '' }])
+        let assistantMessage = ''
+        let buffer = ''
 
-      while (true) {
+        while (true) {
         const { done, value } = await reader.read()
-        
+
         if (done) break
 
-        const chunk = decoder.decode(value, { stream: true })
-        
-        // Parsear el chunk como JSON (Server-Sent Events)
-        const lines = chunk.split('\n')
-        
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const data = JSON.parse(line.slice(6))
-              
-              if (data.answer) {
-                assistantMessage += data.answer
-                setMessages(prev => {
-                  const newMessages = [...prev]
-                  newMessages[newMessages.length - 1] = {
-                    role: 'assistant',
-                    content: assistantMessage
-                  }
-                  return newMessages
-                })
-              }
-            } catch (e) {
-              // Si no es JSON válido, tratarlo como texto plano
-              if (line.slice(6)) {
-                assistantMessage += line.slice(6)
-                setMessages(prev => {
-                  const newMessages = [...prev]
-                  newMessages[newMessages.length - 1] = {
-                    role: 'assistant',
-                    content: assistantMessage
-                  }
-                  return newMessages
-                })
-              }
-            }
-          }
-        }
-      }
+        buffer += decoder.decode(value, { stream: true })
 
-    } catch (error) {
-      console.error('Error:', error)
-      setMessages(prev => [
-        ...prev,
-        { 
-          role: 'assistant', 
-          content: 'Lo siento, hubo un error al procesar tu consulta. Por favor intenta de nuevo.' 
+        // Procesar líneas SSE completas
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || '' // Guardar la última línea incompleta
+
+        for (const line of lines) {
+            if (!line.startsWith('data: ')) continue
+
+            try {
+            const data = JSON.parse(line.slice(6))
+
+            if (data.type === 'token' && data.content) {
+                assistantMessage += data.content
+                setMessages(prev => {
+                const newMessages = [...prev]
+                newMessages[newMessages.length - 1] = {
+                    role: 'assistant',
+                    content: assistantMessage,
+                }
+                return newMessages
+                })
+            }
+
+            if (data.type === 'error') {
+                assistantMessage += `\n\n⚠️ Error: ${data.message}`
+                setMessages(prev => {
+                const newMessages = [...prev]
+                newMessages[newMessages.length - 1] = {
+                    role: 'assistant',
+                    content: assistantMessage,
+                }
+                return newMessages
+                })
+            }
+
+            if (data.type === 'done') {
+                // Acá podrías mostrar metadata como total, items, etc.
+                console.log('Stream completado:', data)
+            }
+            } catch (e) {
+            // Ignorar líneas que no sean JSON válido
+            }
         }
-      ])
+        }
+    } catch (error) {
+        console.error('Error:', error)
+        setMessages(prev => {
+        const newMessages = [...prev]
+        newMessages[newMessages.length - 1] = {
+            role: 'assistant',
+            content: 'Lo siento, hubo un error al procesar tu consulta. Por favor intenta de nuevo.',
+        }
+        return newMessages
+        })
     } finally {
-      setIsLoading(false)
+        setIsLoading(false)
     }
-  }
+    }
 
   return (
     <div className="chat-container">

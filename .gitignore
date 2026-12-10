@@ -3,5 +3,5 @@
 *.pdf
 /data
 *__pycache__*
-*target/*
+target/
 node_modules/

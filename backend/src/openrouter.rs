@@ -1,6 +1,9 @@
 use crate::config::Config;
 use anyhow::{anyhow, Result};
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
+use std::pin::Pin;
 
 const SYSTEM_PROMPT: &str = r#"
 Sos un asistente de transparencia presupuestaria de la Municipalidad de General Pueyrredon.
@@ -14,6 +17,9 @@ Reglas obligatorias:
 6. Cuando cites un gasto, mencioná entidad, programa, página y tipo de registro si están disponibles.
 7. No uses información externa ni conocimiento general.
 "#;
+
+/// Stream de tokens de texto enviado
+pub type TokenStream = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
 
 pub struct LlmClient {
     http: reqwest::Client,
@@ -34,11 +40,32 @@ impl LlmClient {
         }
     }
 
-    pub async fn answer(&self, question: &str, context: &str) -> Result<String> {
+    // ----------------------------------------------------------------
+    // Respuesta en streaming — usada por /query/stream
+    // ----------------------------------------------------------------
+    pub async fn answer_stream(
+        &self,
+        question: &str,
+        context: &str,
+    ) -> Result<TokenStream> {
+        // Modo mock: emite palabras de a poco para probar el streaming
         if self.mock {
-            return Ok(format!(
-                "Respuesta simulada (LLM_MOCK=true).\n\nConsulta: {question}\n\nContexto utilizado:\n{context}"
-            ));
+            let mock_text = format!(
+                "Respuesta simulada en streaming para: \"{question}\".\n\n{}",
+                context
+            );
+            let words: Vec<String> = mock_text
+                .split_inclusive(' ')
+                .map(|s| s.to_string())
+                .collect();
+
+            let stream = async_stream::try_stream! {
+                for word in words {
+                    yield word;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(30)).await;
+                }
+            };
+            return Ok(Box::pin(stream));
         }
 
         let url = format!("{}/chat/completions", self.base_url);
@@ -46,24 +73,20 @@ impl LlmClient {
         let payload = json!({
             "model": self.model,
             "temperature": 0,
+            "stream": true,
             "messages": [
-                {
-                    "role": "system",
-                    "content": SYSTEM_PROMPT
-                },
+                { "role": "system", "content": SYSTEM_PROMPT },
                 {
                     "role": "user",
                     "content": format!(
                         "Consulta del ciudadano:\n{}\n\nRegistros recuperados del presupuesto:\n{}",
-                        question,
-                        context
+                        question, context
                     )
                 }
             ]
         });
 
         let mut req = self.http.post(&url).json(&payload);
-
         if !self.api_key.is_empty() {
             req = req.bearer_auth(&self.api_key);
         }
@@ -74,24 +97,53 @@ impl LlmClient {
 
         let resp = req.send().await?;
         let status = resp.status();
-        let body = resp.text().await?;
 
         if !status.is_success() {
-            return Err(anyhow!("OpenRouter error {}: {}", status, body));
+            let body = resp.text().await?;
+            return Err(anyhow!("OpenRouter stream error {}: {}", status, body));
         }
 
-        let v: Value = serde_json::from_str(&body)?;
+        let byte_stream = resp.bytes_stream();
 
-        let content = v
-            .pointer("/choices/0/message/content")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
+        let stream = async_stream::try_stream! {
+            tokio::pin!(byte_stream);
+            let mut buffer: Vec<u8> = Vec::new();
 
-        if content.trim().is_empty() {
-            return Err(anyhow!("OpenRouter devolvió respuesta vacía: {}", body));
-        }
+            while let Some(chunk_result) = byte_stream.next().await {
+                let chunk: Bytes = chunk_result?;
+                buffer.extend_from_slice(&chunk);
 
-        Ok(content)
+                // Procesar todas las líneas completas del buffer
+                while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+
+                    if line.is_empty() {
+                        continue;
+                    }
+
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        let data = data.trim();
+
+                        if data == "[DONE]" {
+                            return;
+                        }
+
+                        if let Ok(json_val) = serde_json::from_str::<Value>(data) {
+                            if let Some(content) = json_val
+                                .pointer("/choices/0/delta/content")
+                                .and_then(|c| c.as_str())
+                            {
+                                if !content.is_empty() {
+                                    yield content.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        Ok(Box::pin(stream))
     }
 }

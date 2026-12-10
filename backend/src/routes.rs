@@ -7,14 +7,15 @@ use crate::{
 };
 use axum::{
     extract::State,
-    http::StatusCode,
-    response::{IntoResponse, Response},
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures::{Stream, StreamExt};
+use std::convert::Infallible;
 
 pub struct AppState {
     pub config: Config,
@@ -29,95 +30,49 @@ pub struct QueryRequest {
     pub top_k: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct QueryResponse {
-    pub question: String,
-    pub answer: String,
-    pub total_c: i64,
-    pub count: usize,
-    pub items: Vec<BudgetItem>,
-    pub citations: Vec<String>,
-}
-
-pub struct AppError(pub anyhow::Error);
-
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": self.0.to_string() })),
-        )
-            .into_response()
-    }
-}
-
-impl From<anyhow::Error> for AppError {
-    fn from(err: anyhow::Error) -> Self {
-        Self(err)
-    }
-}
-
 pub async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-pub async fn query(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<QueryRequest>,
-) -> Result<Json<QueryResponse>, AppError> {
-    let top_k = req
-        .top_k
-        .unwrap_or(state.config.top_k)
-        .clamp(1, 100);
+async fn do_retrieval(
+    state: &AppState,
+    req: &QueryRequest,
+) -> anyhow::Result<(Vec<BudgetItem>, i64)> {
+    let top_k = req.top_k.unwrap_or(state.config.top_k).clamp(1, 100);
 
-    tracing::info!("Query: {:?}", req.question);
-
-    // 1. Embedding de la consulta
+    // 1. Embedding
     let embedding = state.embedder.embed_query(&req.question).await?;
 
-    // 2. Búsqueda semántica
+    // 2. Búsqueda en Chroma
     let hits = state
         .chroma
         .query(&state.config.chroma_collection, &embedding, top_k)
         .await?;
 
     if hits.is_empty() {
-        return Ok(Json(QueryResponse {
-            question: req.question,
-            answer: "No encontré registros presupuestarios relacionados con esa consulta."
-                .to_string(),
-            total_c: 0,
-            count: 0,
-            items: vec![],
-            citations: vec![],
-        }));
+        return Ok((vec![], 0));
     }
 
-    // 3. Construir referencias para SQLite
+    // 3. Construir referencias
     let mut refs: Vec<(String, String)> = Vec::new();
     let mut order: HashMap<String, (usize, Option<f32>)> = HashMap::new();
 
     for (idx, hit) in hits.iter().enumerate() {
         let (table, ref_id) = parse_reference(hit);
-
         if table.is_empty() || ref_id.is_empty() {
             continue;
         }
-
         order.insert(ref_id.clone(), (idx, hit.distance));
         refs.push((table, ref_id));
     }
 
     // 4. Buscar en SQLite
     let db_path = state.config.db_path.clone();
+    let mut items = tokio::task::spawn_blocking(move || db::fetch_items(&db_path, &refs))
+        .await
+        .map_err(anyhow::Error::from)??;
 
-    let mut items = tokio::task::spawn_blocking(move || {
-        db::fetch_items(&db_path, &refs)
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-
-    // 5. Ordenar por ranking semántico y asignar distancia
+    // 5. Ordenar y asignar distancia
     for item in items.iter_mut() {
         if let Some((_, dist)) = order.get(&item.ref_id) {
             item.distance = *dist;
@@ -131,42 +86,104 @@ pub async fn query(
             .unwrap_or(usize::MAX)
     });
 
-    // 6. Suma exacta en Rust
     let total_c: i64 = items.iter().map(|i| i.monto_c).sum();
 
-    // 7. Contexto para el LLM
-    let context = build_context(&items, total_c);
+    Ok((items, total_c))
+}
 
-    // 8. Respuesta LLM
-    let answer = state.llm.answer(&req.question, &context).await?;
+    pub async fn query_stream(
+        State(state): State<Arc<AppState>>,
+        Json(req): Json<QueryRequest>,
+    ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+        let stream = async_stream::stream! {
+            // ------------------------------------------------
+            // 1. Retrieval (embedding + Chroma + SQLite)
+            // ------------------------------------------------
+            let retrieval_result = do_retrieval(&state, &req).await;
 
-    // 9. Citas simples
-    let mut citations = Vec::new();
+            let (items, total_c) = match retrieval_result {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Ok(event) = Event::default().json_data(serde_json::json!({
+                        "type": "error",
+                        "message": format!("Error en retrieval: {}", e)
+                    })) {
+                        yield Ok(event);
+                    }
+                    return;
+                }
+            };
 
-    for item in &items {
-        let citation = format!(
-            "{} (tabla: {}, tipo: {})",
-            item.page
-                .map(|p| format!("página {}", p))
-                .unwrap_or_else(|| "sin página".to_string()),
-            item.table_name,
-            item.record_type
-        );
+            // ------------------------------------------------
+            // 2. Enviar metadata inicial al frontend
+            // ------------------------------------------------
+            let metadata_event = serde_json::json!({
+                "type": "metadata",
+                "total_c": total_c,
+                "count": items.len(),
+                "items": items
+            });
 
-        if !citations.contains(&citation) {
-            citations.push(citation);
-        }
+            if let Ok(event) = Event::default().json_data(metadata_event) {
+                yield Ok(event);
+            }
+
+            // ------------------------------------------------
+            // 3. Stream de tokens del LLM
+            // ------------------------------------------------
+            let context = build_context(&items, total_c);
+
+            match state.llm.answer_stream(&req.question, &context).await {
+                Ok(mut token_stream) => {
+                    while let Some(token_result) = token_stream.next().await {
+                        match token_result {
+                            Ok(token) => {
+                                if let Ok(event) = Event::default().json_data(serde_json::json!({
+                                    "type": "token",
+                                    "content": token
+                                })) {
+                                    yield Ok(event);
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(event) = Event::default().json_data(serde_json::json!({
+                                    "type": "error",
+                                    "message": e.to_string()
+                                })) {
+                                    yield Ok(event);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(event) = Event::default().json_data(serde_json::json!({
+                        "type": "error",
+                        "message": e.to_string()
+                    })) {
+                        yield Ok(event);
+                    }
+                }
+            }
+
+            // ------------------------------------------------
+            // 4. Evento final
+            // ------------------------------------------------
+            if let Ok(event) = Event::default().json_data(serde_json::json!({
+                "type": "done"
+            })) {
+                yield Ok(event);
+            }
+        };
+
+        Sse::new(stream).keep_alive(
+            KeepAlive::default()
+                .interval(tokio::time::Duration::from_secs(15))
+                .text("keep-alive"),
+        )
     }
 
-    Ok(Json(QueryResponse {
-        question: req.question,
-        answer,
-        total_c,
-        count: items.len(),
-        items,
-        citations,
-    }))
-}
 
 fn parse_reference(hit: &ChromaHit) -> (String, String) {
     if let Some(obj) = hit.metadata.as_object() {

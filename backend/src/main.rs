@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/health", get(routes::health))
-        .route("/query", post(routes::query))
+        .route("/query/stream", post(routes::query_stream)) 
         .layer(CorsLayer::permissive())
         .with_state(state);
 
