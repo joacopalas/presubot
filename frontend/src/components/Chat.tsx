@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 interface Message {
   role: 'user' | 'assistant'
@@ -123,24 +125,25 @@ function Chat() {
   return (
     <div className="chat-container">
       <div className="messages">
-        {messages.map((message, index) => (
-          <div key={index} className={`message ${message.role}`}>
-            <div className="message-content">
-              <p>{message.content}</p>
-            </div>
-          </div>
-        ))}
-        {isLoading && messages[messages.length - 1]?.content === '' && (
-          <div className="message assistant">
-            <div className="message-content">
-              <div className="typing-indicator">
-                <span></span>
-                <span></span>
-                <span></span>
+        {messages.map((message, index) => {
+          if (message.role === 'assistant' && message.content === '') {
+            return null
+          }
+
+          return (
+            <div key={index} className={`message ${message.role}`}>
+              <div className="message-content">
+                {message.role === 'assistant' ? (
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {message.content}
+                  </ReactMarkdown>
+                ) : (
+                  <p>{message.content}</p>
+                )}
               </div>
             </div>
-          </div>
-        )}
+          )
+        })}
         <div ref={messagesEndRef} />
       </div>
 
