@@ -6,10 +6,6 @@ import chromadb
 from etl.nim_embeddings import NIMEmbeddingFunction
 
 
-# --------------------------------------------------------------------
-# Constructores de documento (texto a embeddear, sin montos)
-# --------------------------------------------------------------------
-
 def build_form7_doc(row):
     parts = []
     for k in ("descripcion", "programa", "cat_programatica", "entidad"):
@@ -50,15 +46,8 @@ def build_gasto_doc(row):
     return " | ".join(parts)
 
 
-# --------------------------------------------------------------------
-# Carga de cada tabla
-# --------------------------------------------------------------------
-
 def collect_form7(conn):
-    rows = conn.execute(
-        "SELECT * FROM form7_items"
-    ).fetchall()
-
+    rows = conn.execute("SELECT * FROM form7_items").fetchall()
     ids, docs, metas = [], [], []
     for r in rows:
         r = dict(r)
@@ -79,7 +68,6 @@ def collect_form12(conn):
     rows = conn.execute(
         "SELECT * FROM form12_resumen WHERE is_total = 0"
     ).fetchall()
-
     ids, docs, metas = [], [], []
     for r in rows:
         r = dict(r)
@@ -100,7 +88,6 @@ def collect_gastos(conn):
     rows = conn.execute(
         "SELECT * FROM gasto_jurisdiccion WHERE is_total = 0"
     ).fetchall()
-
     ids, docs, metas = [], [], []
     for r in rows:
         r = dict(r)
@@ -117,24 +104,18 @@ def collect_gastos(conn):
     return ids, docs, metas
 
 
-# --------------------------------------------------------------------
-# Main
-# --------------------------------------------------------------------
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="data/presupuesto2027.db")
-    ap.add_argument("--chroma-path", default="data/chroma")
+    ap.add_argument("--chroma-url", default="http://127.0.0.1:8000")
     ap.add_argument("--collection", default="presupuesto2027_all")
     ap.add_argument("--batch-size", type=int, default=64)
-    ap.add_argument("--recreate", action="store_true",
-                    help="borra la colección si existe antes de cargar")
+    ap.add_argument("--recreate", action="store_true")
     args = ap.parse_args()
 
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
 
-    # Juntar todo
     all_ids, all_docs, all_metas = [], [], []
 
     ids, docs, metas = collect_form7(conn)
@@ -158,8 +139,8 @@ def main():
         print("Nada para cargar. Saliendo.")
         return
 
-    # ChromaDB
-    client = chromadb.PersistentClient(path=args.chroma_path)
+    # Usar cliente HTTP en lugar de PersistentClient
+    client = chromadb.HttpClient(host="127.0.0.1", port=8000)
 
     if args.recreate:
         try:
@@ -176,7 +157,6 @@ def main():
         metadata={"hnsw:space": "cosine"},
     )
 
-    # Carga en batches
     for i in range(0, total, args.batch_size):
         collection.add(
             ids=all_ids[i : i + args.batch_size],
