@@ -3,7 +3,7 @@ import sqlite3
 
 import chromadb
 
-from etl.nim_embeddings import NIMEmbeddingFunction
+from etl.jina_embeddings import embed_query, get_embedder
 
 
 def format_pesos(centavos: int) -> str:
@@ -24,11 +24,11 @@ def main():
     client = chromadb.PersistentClient(path=args.chroma_path)
     collection = client.get_collection(name=args.collection)
 
-    # 2. Generar el embedding de la query con NIM (input_type="query")
-    query_fn = NIMEmbeddingFunction(input_type="query")
-    query_embedding = query_fn([args.query])[0]
+    # 2. Generar el embedding de la query con Jina (task=retrieval.query)
+    query_embedding = embed_query(args.query)
+    embedder = get_embedder()
 
-    print(f"[DEBUG] Query embebida con: {query_fn.model_name}")
+    print(f"[DEBUG] Query embebida con: {embedder.model_name}")
     print(f"[DEBUG] Dimensión del embedding: {len(query_embedding)}")
     print(f"[DEBUG] Documentos en colección: {collection.count()}")
 
@@ -49,14 +49,20 @@ def main():
     # 4. Obtener montos exactos de SQLite
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
-    placeholders = ",".join("?" * len(ids))
+    # Los IDs de la colección pueden incluir prefijos/chunks; usamos ref_id si existe.
+    metadatas = results.get("metadatas") or [[]]
+    raw_ids = []
+    for idx, result_id in enumerate(ids):
+        meta = metadatas[0][idx] if metadatas and idx < len(metadatas[0]) else {}
+        raw_ids.append((meta or {}).get("ref_id") or result_id)
+    placeholders = ",".join("?" * len(raw_ids))
     rows = conn.execute(
-        f"SELECT * FROM form7_items WHERE id IN ({placeholders})", ids
+        f"SELECT * FROM form7_items WHERE id IN ({placeholders})", raw_ids
     ).fetchall()
     conn.close()
 
     # Ordenar por distancia (menor = más relevante)
-    id_to_dist = dict(zip(ids, distances))
+    id_to_dist = {raw_id: dist for raw_id, dist in zip(raw_ids, distances)}
     rows_sorted = sorted(rows, key=lambda r: id_to_dist.get(r["id"], 999))
 
     # 5. Agregar

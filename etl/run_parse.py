@@ -46,7 +46,7 @@ def main() -> None:
     parser.add_argument(
         "--embed",
         action="store_true",
-        help="Genera embeddings con NVIDIA NIM",
+        help="Genera embeddings con Jina AI",
     )
     parser.add_argument(
         "--embed-out",
@@ -93,7 +93,7 @@ def main() -> None:
 
         if len(vectors) != len(unique_items):
             raise RuntimeError(
-                f"NIM devolvió {len(vectors)} embeddings para {len(unique_items)} textos"
+                f"Jina devolvió {len(vectors)} embeddings para {len(unique_items)} textos"
             )
 
         embed_out = args.embed_out or str(

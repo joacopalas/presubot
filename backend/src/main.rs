@@ -1,7 +1,7 @@
 mod chroma;
 mod config;
 mod db;
-mod nim;
+mod embeddings;
 mod openrouter;
 mod routes;
 
@@ -24,11 +24,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = config::Config::from_env();
+    let config = config::Config::from_env()?;
     let addr = config.http_addr.clone();
 
     let state = Arc::new(routes::AppState {
-        embedder: nim::EmbeddingClient::new(&config),
+        embedder: embeddings::EmbeddingClient::new(&config),
         chroma: chroma::ChromaClient::new(&config),
         llm: openrouter::LlmClient::new(&config),
         config,

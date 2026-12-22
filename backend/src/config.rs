@@ -1,5 +1,9 @@
-use serde_json::Value;
+use anyhow::{bail, Result};
 use std::env;
+
+pub const DEFAULT_EMBEDDING_MODEL: &str = "jina-embeddings-v5-text-small";
+pub const DEFAULT_EMBEDDING_DIMENSIONS: usize = 1024;
+pub const SUPPORTED_EMBEDDING_DIMENSIONS: [usize; 7] = [32, 64, 128, 256, 512, 768, 1024];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -9,10 +13,10 @@ pub struct Config {
     pub chroma_base_url: String,
     pub chroma_collection: String,
 
-    pub nim_base_url: String,
-    pub nim_api_key: String,
-    pub nim_embed_model: String,
-    pub nim_extra_body: Value,
+    pub jina_api_key: String,
+    pub jina_base_url: String,
+    pub embedding_model: String,
+    pub embedding_dimensions: usize,
 
     pub openrouter_base_url: String,
     pub openrouter_api_key: String,
@@ -23,23 +27,29 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
-        let nim_extra_body = env::var("NIM_EMBED_EXTRA_BODY")
+    pub fn from_env() -> Result<Self> {
+        let embedding_dimensions = env::var("EMBEDDING_DIMENSIONS")
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({ "input_type": "query" }));
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                v.trim()
+                    .parse::<usize>()
+                    .map_err(|_| anyhow::anyhow!("EMBEDDING_DIMENSIONS inválido: {}", v))
+            })
+            .transpose()?
+            .unwrap_or(DEFAULT_EMBEDDING_DIMENSIONS);
 
-        Self {
+        let cfg = Self {
             http_addr: env_or("HTTP_ADDR", "127.0.0.1:3001"),
             db_path: env_or("SQLITE_PATH", "../data/presupuesto2027.db"),
 
             chroma_base_url: env_or("CHROMA_BASE_URL", "http://127.0.0.1:8000/api/v1"),
             chroma_collection: env_or("CHROMA_COLLECTION", "presupuesto2027_all"),
 
-            nim_base_url: env_or("NIM_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-            nim_api_key: env::var("NIM_API_KEY").unwrap_or_default(),
-            nim_embed_model: env_or("NIM_EMBED_MODEL", ""),
-            nim_extra_body,
+            jina_api_key: env::var("JINA_API_KEY").unwrap_or_default(),
+            jina_base_url: env_or("JINA_BASE_URL", "https://api.jina.ai/v1"),
+            embedding_model: env_or("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
+            embedding_dimensions,
 
             openrouter_base_url: env_or(
                 "OPENROUTER_BASE_URL",
@@ -56,7 +66,41 @@ impl Config {
             llm_mock: env::var("LLM_MOCK")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+        };
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.jina_api_key.trim().is_empty() {
+            bail!("JINA_API_KEY es obligatorio para generar embeddings con Jina AI");
         }
+
+        let model = self.embedding_model.trim();
+        if model.is_empty() {
+            bail!("EMBEDDING_MODEL no puede estar vacío");
+        }
+
+        let model_name = model.strip_prefix("models/").unwrap_or(model);
+        if !matches!(
+            model_name,
+            "jina-embeddings-v5-text-small" | "jina-embeddings-v5-text-nano"
+        ) {
+            bail!(
+                "EMBEDDING_MODEL='{}' no soportado; usá jina-embeddings-v5-text-small o jina-embeddings-v5-text-nano",
+                model_name
+            );
+        }
+
+        if !SUPPORTED_EMBEDDING_DIMENSIONS.contains(&self.embedding_dimensions) {
+            bail!(
+                "EMBEDDING_DIMENSIONS={} no soportado; valores permitidos: 32, 64, 128, 256, 512, 768 o 1024",
+                self.embedding_dimensions
+            );
+        }
+
+        Ok(())
     }
 }
 

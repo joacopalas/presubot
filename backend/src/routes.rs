@@ -2,7 +2,7 @@ use crate::{
     chroma::{ChromaClient, ChromaHit},
     config::Config,
     db::{self, BudgetItem},
-    nim::EmbeddingClient,
+    embeddings::EmbeddingClient,
     openrouter::LlmClient,
 };
 use axum::{
